@@ -27,7 +27,7 @@ NUTRIENT_COLUMNS = [
     "saturated_fat_g", "monounsaturated_fat_g", "polyunsaturated_fat_g",
     "cholesterol_mg", "potassium_mg", "phosphorus_mg", "zinc_mg",
     "vitamin_a_ug", "vitamin_d_ug", "vitamin_b6_mg", "vitamin_b12_ug",
-    "niacin_mg",
+    "niacin_mg", "alcohol_g",
 ]
 
 

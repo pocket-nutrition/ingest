@@ -6,11 +6,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from pipeline.index_search import (
+    _answerable_profile,
     _build_document,
     _build_off_document,
     _build_recipe_document,
     _build_unit_labels,
     _first_brand,
+    _index_body,
+    _label_languages,
     _select_curated,
     _stream_off_products_from_db,
 )
@@ -36,6 +39,15 @@ def test_select_curated_empty_mapped_drops_everything():
     assert _select_curated(ingredients, set()) == {}
 
 
+def test_select_curated_keeps_foods_that_extend_another_and_unavailable_ones():
+    ingredients = {
+        "spaghetti": {"id": "spaghetti", "extends": "pasta"},
+        "limeade_concentrate": {"id": "limeade_concentrate", "unavailable": "no table describes it"},
+        "draft": {"id": "draft"},
+    }
+    assert set(_select_curated(ingredients, set())) == {"spaghetti", "limeade_concentrate"}
+
+
 def test_select_curated_preserves_ingredient_dict():
     ingredients = {"rice": {"id": "rice", "food_group": "cereal"}}
     result = _select_curated(ingredients, {"rice"})
@@ -46,32 +58,104 @@ def test_select_curated_preserves_ingredient_dict():
 # _build_unit_labels
 # ---------------------------------------------------------------------------
 
+def _names(**units):
+    return {"names": {lang: {"name": "x", "unit_label": unit} for lang, unit in units.items()}}
+
+
 def test_build_unit_labels_both_languages():
-    labels = _build_unit_labels({"unit_label_fr": "c.à.c.", "unit_label_en": "tsp"})
+    labels = _build_unit_labels(_names(fr="c.à.c.", en="tsp"))
     by_lang = {lbl["lang"]: lbl["text"] for lbl in labels}
     assert by_lang == {"fr": "c.à.c.", "en": "tsp"}
 
 
 def test_build_unit_labels_new_language_needs_no_code_change():
-    # Any unit_label_xx key is picked up by prefix, not by an fr/en allowlist — this is the whole
-    # point: a third language is a knowledge-base data change, never a change here.
-    labels = _build_unit_labels({"unit_label_fr": "c.à.c.", "unit_label_es": "cdta."})
+    # Any language of the names block is taken, not an fr/en allowlist: a third language is a
+    # knowledge-base data change, never a change here.
+    labels = _build_unit_labels(_names(fr="c.à.c.", es="cdta."))
     by_lang = {lbl["lang"]: lbl["text"] for lbl in labels}
     assert by_lang == {"fr": "c.à.c.", "es": "cdta."}
 
 
 def test_build_unit_labels_skips_absent_or_blank():
-    assert _build_unit_labels({"unit_label_fr": None, "unit_label_en": ""}) == []
+    assert _build_unit_labels(_names(fr=None, en="")) == []
+    assert _build_unit_labels({"names": {"en": {"name": "rice"}}}) == []
     assert _build_unit_labels({}) == []
 
 
 def test_build_document_embeds_unit_labels():
-    ingredient = {"id": "egg", "unit_label_fr": "oeuf", "unit_label_en": "egg"}
+    ingredient = {"id": "egg", **_names(fr="oeuf", en="egg")}
     doc = _build_document("egg", ingredient, trained_set=set())
     by_lang = {lbl["lang"]: lbl["text"] for lbl in doc["unit_labels"]}
     assert by_lang == {"fr": "oeuf", "en": "egg"}
-    assert "unit_label_fr" not in doc
-    assert "unit_label_en" not in doc
+    assert "names" not in doc
+
+
+# ---------------------------------------------------------------------------
+# labels, one analysed field per language
+# ---------------------------------------------------------------------------
+
+_APPLE = {
+    "id": "apple",
+    "names": {
+        "en": {"name": "apple", "plural": "apples", "aliases": ["eating apple"]},
+        "fr": {"name": "pomme", "plural": "pommes"},
+        "de": {"name": "Apfel"},
+    },
+}
+
+
+def test_labels_carry_names_plurals_and_aliases_under_their_real_language():
+    labels = _build_document("apple", _APPLE, trained_set=set())["labels"]
+
+    assert [(lbl["lang"], lbl["kind"], lbl["text"]) for lbl in labels] == [
+        ("en", "name", "apple"), ("en", "plural", "apples"), ("en", "alias", "eating apple"),
+        ("fr", "name", "pomme"), ("fr", "plural", "pommes"),
+        ("de", "name", "Apfel"),
+    ]
+
+
+def test_a_label_is_analysed_in_its_own_language_only():
+    labels = _build_document("apple", _APPLE, trained_set=set())["labels"]
+
+    assert all(lbl["analyzed"] == {lbl["lang"]: lbl["text"]} for lbl in labels)
+
+
+def test_the_index_has_one_analysed_field_per_language_found_in_the_data():
+    label_fields = _index_body({"fr", "en", "de", "eo"})["mappings"]["properties"]["labels"]["properties"]
+
+    analyzers = {lang: field["analyzer"] for lang, field in label_fields["analyzed"]["properties"].items()}
+    # Elasticsearch has no analyzer for Esperanto: the neutral one is used.
+    assert analyzers == {"fr": "french", "en": "english", "de": "german", "eo": "standard"}
+
+
+def test_the_languages_of_the_index_come_from_ingredients_recipes_and_products():
+    recipes = {"r": {"names": {"it": {"name": "risotto"}}}}
+
+    assert _label_languages({"apple": _APPLE}, recipes) == {"en", "fr", "de", "it"}
+    assert _label_languages({}, {}) == {"en", "fr"}  # Open Food Facts names
+
+
+def test_product_labels_are_analysed_in_their_language_too():
+    doc = _build_off_document({"code": "1", "product_name": "Beer", "product_name_fr": "Bière"})
+
+    assert [lbl["analyzed"] for lbl in doc["labels"]] == [{"fr": "Bière"}, {"en": "Beer"}]
+
+
+def test_a_redis_still_in_the_old_layout_keeps_the_live_index(monkeypatch):
+    # Community not reloaded yet: every label would fall back to the ingredient id.
+    from pipeline import index_search
+
+    es = MagicMock()
+    es.indices.exists.return_value = False
+    monkeypatch.setattr(index_search, "Elasticsearch", lambda *args, **kwargs: es)
+    monkeypatch.setattr(index_search, "fetch_ingredients", lambda: {"apple": _APPLE, "fig": {"id": "fig", "name_en": "fig"}})
+    monkeypatch.setattr(index_search, "fetch_recipes", lambda: {})
+
+    with pytest.raises(RuntimeError, match="names"):
+        index_search.run(profiles={}, yields={})
+
+    es.indices.create.assert_not_called()
+    es.indices.update_aliases.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -196,15 +280,105 @@ def test_build_off_document_serving_size_g_rejects_non_positive():
     assert doc["serving_size_g"] is None
 
 
+def _off_doc(quantity, serving=None):
+    return _build_off_document({
+        "code": "7", "product_name": "Test", "product_name_fr": None,
+        "quantity": quantity, "serving_quantity": serving,
+    })
+
+
+@pytest.mark.parametrize("quantity", ["0 g", "0g/0ml", "0 ml", "0l", "0 kg", "6 x 0 g"])
+def test_a_pack_of_zero_is_unknown(quantity):
+    """OFF writes 0 when the pack size is not known."""
+    doc = _off_doc(quantity, serving=30.0)
+    assert doc["portion_g"] is None
+    assert doc["package_size_g"] is None
+    assert doc["package_size_ml"] is None
+    assert doc["serving_size_g"] == pytest.approx(30.0)
+
+
+def test_a_pack_under_half_a_gram_keeps_its_weight_as_portion():
+    """Saffron is sold by 0.4 g: rounding to the gram must not make its portion 0."""
+    doc = _off_doc("0.4 g")
+    assert doc["portion_g"] == pytest.approx(0.4)
+    assert doc["package_size_g"] == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize("quantity, serving", [
+    ("55 g", 113.0),
+    ("200 ml", 240.0),
+    ("4 x 30 ml", 330.0),
+    ("40g x 3", 130.0),
+    ("36 g (3 x 12 g)", 175.0),
+    ("100 g x 3 g", 250.0),      # 3 g is a quantity, not a count
+])
+def test_a_serving_larger_than_the_whole_pack_is_ignored(quantity, serving):
+    doc = _off_doc(quantity, serving)
+    assert doc["serving_size_g"] is None
+    assert doc["portion_g"] > 0
+
+
+@pytest.mark.parametrize("quantity, serving", [
+    ("355 g", 355.0),            # the whole pack is one serving
+    ("4 x 125 g", 250.0),        # two units of a multipack
+    ("40g x 3", 80.0),           # the same, written the other way round
+    ("52 g × 5", 85.0),
+    ("125g*6", 750.0),
+    ("450g + 50g", 500.0),       # only the first part of a sum is read
+    ("0 x 25 g", 100.0),         # an unreadable count: nothing to compare
+    ("lot de 3", 5000.0),        # an unreadable pack: nothing to compare
+    (None, 5000.0),
+])
+def test_a_serving_the_pack_can_hold_or_cannot_be_compared_to_is_kept(quantity, serving):
+    assert _off_doc(quantity, serving)["serving_size_g"] == pytest.approx(serving)
+
+
+def test_float_noise_in_a_serving_is_not_a_contradiction():
+    assert _off_doc("465 g", 465.00000000000006)["serving_size_g"] == 465.0
+    assert _off_doc("2,01 Kg", 2010.0)["serving_size_g"] == 2010.0
+
+
+@pytest.mark.parametrize("quantity, serving, size", [
+    ("1.000 g", 33.0, 1000.0),
+    ("1,200 g", None, 1200.0),
+    ("1.170 g (3 x 390 g)", 40.0, 1170.0),
+    ("340.194 g", 15.0, 340.194),       # two digits or more before the mark: a decimal
+    ("200,000 g", None, 200.0),
+    ("2.686 g", 2.686, 2.686),          # the serving confirms the decimal
+    ("0.856 g", 0.856, 0.856),
+    ("0,230g", 10.0, None),             # 0.230 kg with the wrong unit, or saffron: nobody knows
+    ("0.125 g", None, None),
+    ("1.5 g", None, 1.5),
+    ("1.000 kg", None, 1000.0),         # a decimal: nobody sells a tonne
+    ("100 x 0.085g", 0.085, 0.085),     # one unit of a multipack: always a decimal
+])
+def test_a_mark_before_three_digits_is_a_thousands_separator_or_a_decimal(quantity, serving, size):
+    """OFF contributors write 1000 g as "1.000 g" or "1,000 g"."""
+    doc = _off_doc(quantity, serving)
+    assert doc["package_size_g"] == (None if size is None else pytest.approx(size))
+    assert doc["serving_size_g"] == (None if serving is None else pytest.approx(serving))
+
+
+def test_a_volume_with_a_thousands_separator():
+    doc = _off_doc("1.200 ml (6 x 200 ml)", 200.0)
+    assert doc["package_size_ml"] == pytest.approx(1200.0)
+    assert doc["serving_size_g"] == pytest.approx(200.0)
+
+
+def test_a_serving_that_rounds_to_zero_is_absent():
+    assert _off_doc("100 g", 4e-7)["serving_size_g"] is None
+
+
 # ---------------------------------------------------------------------------
 # _build_recipe_document
 # ---------------------------------------------------------------------------
 
 _RACLETTE = {
     "id": "raclette",
-    "name_en": "traditional raclette",
-    "name_fr": "raclette traditionnelle",
-    "aliases_fr": ["raclette savoyarde"],
+    "names": {
+        "en": {"name": "traditional raclette"},
+        "fr": {"name": "raclette traditionnelle", "aliases": ["raclette savoyarde"]},
+    },
     "components": [
         {"ingredient_id": "potato", "weight_g": 200, "cooking_method": "boiled"},
         {"ingredient_id": "raclette_cheese", "weight_g": 100, "cooking_method": "grilled"},
@@ -336,3 +510,192 @@ def test_curated_and_recipe_documents_carry_no_brand():
     """
     recipe = _build_recipe_document("raclette", _RACLETTE, {"potato", "raclette_cheese"})
     assert recipe.get("brand") is None
+
+
+# ---------------------------------------------------------------------------
+# _answerable_profile
+# ---------------------------------------------------------------------------
+
+def test_a_profile_without_energy_is_not_served():
+    # Chlorella: one Ciqual row with protein, fat and carbohydrate, no energy.
+    assert _answerable_profile({"protein_g": 48.5, "fat_g": 11.4}) == {}
+
+
+def test_an_ingredient_without_any_profile_carries_none():
+    # Mapped to cooked rows only: no raw profile to answer with.
+    assert _answerable_profile(None) == {}
+    assert _answerable_profile({}) == {}
+
+
+def test_an_energy_that_is_not_a_number_does_not_count():
+    assert _answerable_profile({"energy_kcal": float("nan"), "protein_g": 6.3}) == {}
+    assert _answerable_profile({"energy_kcal": None, "protein_g": 6.3}) == {}
+
+
+def test_a_profile_with_energy_is_served_whole():
+    profile = _answerable_profile({"energy_kcal": 620.0, "protein_g": 21.2, "fiber_g": None})
+
+    assert profile == {"energy_kcal": 620.0, "protein_g": 21.2, "fiber_g": None}
+
+
+def test_a_food_with_zero_energy_is_served():
+    assert _answerable_profile({"energy_kcal": 0.0}) == {"energy_kcal": 0.0}
+
+
+# --- a failed build leaves no index behind ------------------------------------------------------
+
+def test_a_build_that_fails_deletes_its_unfinished_index(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from pipeline import index_search
+
+    es = MagicMock()
+    es.indices.exists.return_value = False
+    # A full disk: the index is created but its shard never starts, so the wait times out.
+    es.cluster.health.side_effect = RuntimeError("408 timed out, status red")
+    monkeypatch.setattr(index_search, "Elasticsearch", lambda *args, **kwargs: es)
+    monkeypatch.setattr(index_search, "fetch_ingredients", lambda: {"apple": _APPLE})
+    monkeypatch.setattr(index_search, "fetch_recipes", lambda: {})
+
+    with pytest.raises(RuntimeError, match="status red"):
+        index_search.run(profiles={}, yields={})
+
+    created = es.indices.create.call_args.kwargs["index"]
+    es.indices.delete.assert_called_once_with(index=created, ignore_unavailable=True)
+    es.indices.update_aliases.assert_not_called()
+
+
+def test_the_failure_is_still_raised_when_the_cleanup_fails_too():
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from pipeline.index_search import _dropped_on_failure
+
+    es = MagicMock()
+    es.indices.delete.side_effect = ConnectionError("gone")
+
+    with pytest.raises(ValueError, match="first"):
+        with _dropped_on_failure(es, "product_search_1"):
+            raise ValueError("first")
+
+
+def test_a_build_that_succeeds_keeps_its_index():
+    from unittest.mock import MagicMock
+
+    from pipeline.index_search import _dropped_on_failure
+
+    es = MagicMock()
+
+    with _dropped_on_failure(es, "product_search_1"):
+        pass
+
+    es.indices.delete.assert_not_called()
+
+
+# --- the volumes of the serving units come from Knowledge --------------------------
+
+_UNIT_VOLUMES = {"cup": 240.0, "tablespoon": 15.0, "pinch": 0.3}
+
+
+def test_an_ingredient_carries_the_volume_of_each_of_its_serving_units():
+    ingredient = {"id": "rice", "serving_unit_types": ["tablespoon", "cup"]}
+
+    doc = _build_document("rice", ingredient, trained_set=set(), unit_volumes=_UNIT_VOLUMES)
+
+    assert doc["serving_unit_types"] == ["tablespoon", "cup"]
+    assert doc["serving_unit_volumes_ml"] == {"tablespoon": 15.0, "cup": 240.0}
+
+
+def test_an_ingredient_without_serving_units_carries_no_volume():
+    doc = _build_document("rice", {"id": "rice"}, trained_set=set(), unit_volumes=_UNIT_VOLUMES)
+
+    assert doc["serving_unit_volumes_ml"] == {}
+
+
+def test_a_serving_unit_knowledge_gives_no_volume_for_is_left_out_and_logged(caplog):
+    ingredient = {"id": "rice", "serving_unit_types": ["cup", "bucket"]}
+
+    doc = _build_document("rice", ingredient, trained_set=set(), unit_volumes=_UNIT_VOLUMES)
+
+    assert doc["serving_unit_volumes_ml"] == {"cup": 240.0}
+    assert "bucket" in caplog.text
+
+
+def test_a_build_without_unit_volumes_in_redis_keeps_the_live_index(monkeypatch):
+    # Without them every cup and spoon would silently disappear from the answers of the API.
+    from pipeline import index_search
+
+    es = MagicMock()
+    es.indices.exists.return_value = False
+    monkeypatch.setattr(index_search, "Elasticsearch", lambda *args, **kwargs: es)
+    monkeypatch.setattr(index_search, "fetch_ingredients", lambda: {"rice": {"id": "rice", "names": {"en": {"name": "rice"}}}})
+    monkeypatch.setattr(index_search, "fetch_recipes", lambda: {})
+    monkeypatch.setattr(index_search, "fetch_unit_volumes", lambda: {})
+
+    with pytest.raises(RuntimeError, match="unit volumes"):
+        index_search.run(profiles={}, yields={})
+
+    es.indices.update_aliases.assert_not_called()
+
+
+def test_fetch_unit_volumes_reads_the_key_community_writes(monkeypatch):
+    from pipeline import knowledge_store
+
+    redis = MagicMock()
+    redis.get.side_effect = {"knowledge:unit_types": '{"cup": 240.0, "pinch": 0.3}'}.get
+    monkeypatch.setattr(knowledge_store, "_r", lambda: redis)
+    assert knowledge_store.fetch_unit_volumes() == {"cup": 240.0, "pinch": 0.3}
+
+    redis.get.side_effect = {}.get
+    assert knowledge_store.fetch_unit_volumes() == {}
+
+
+def test_the_shown_text_of_a_label_is_stored_but_not_searched():
+    # Searching goes through analyzed.<lang> and normalized.
+    label = _index_body({"en"})["mappings"]["properties"]["labels"]["properties"]
+    assert label["text"] == {"type": "keyword", "index": False, "doc_values": False}
+
+
+# ---------------------------------------------------------------------------
+# Numbers the index cannot hold
+# ---------------------------------------------------------------------------
+
+_TOO_LARGE = 8.56e47  # finite in Python, infinite in a 32-bit float field
+
+
+def _numbers(doc: dict) -> list[float]:
+    return [v for v in doc.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+
+
+def test_a_number_too_large_for_the_index_is_unknown_and_the_others_are_kept():
+    doc = _build_off_document({
+        "code": "4009900415934", "product_name": "Orbit", "energy_kcal_100g": 55.0, "fat_100g": _TOO_LARGE,
+    })
+    assert doc["fat_g"] is None
+    assert doc["energy_kcal"] == pytest.approx(55.0)
+
+
+@pytest.mark.parametrize("row", [
+    {"sodium_100g": 1e37},  # fits in grams, not in milligrams
+    {"serving_quantity": _TOO_LARGE},
+    {"quantity": "9" * 48 + " g"},
+    {"quantity": "9" * 37 + " kg"},  # fits in kilograms, not in grams
+    {"quantity": "9" * 250 + " ml", "serving_quantity": 30.0},
+])
+def test_no_number_of_a_product_exceeds_what_the_index_holds(row):
+    doc = _build_off_document({"code": "1", "product_name": "Test", **row})
+    assert all(abs(n) <= 3.4028234663852886e38 for n in _numbers(doc))
+
+
+def test_a_pack_too_large_for_the_index_is_unknown_and_the_serving_is_kept():
+    doc = _off_doc("9" * 48 + " g", serving=30.0)
+    assert doc["package_size_g"] is None
+    assert doc["portion_g"] is None
+    assert doc["serving_size_g"] == pytest.approx(30.0)
+
+
+def test_an_ingredient_value_too_large_for_the_index_is_unknown():
+    assert _answerable_profile({"energy_kcal": 55.0, "fat_g": _TOO_LARGE}) == {"energy_kcal": 55.0, "fat_g": None}

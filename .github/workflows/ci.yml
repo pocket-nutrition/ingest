@@ -118,13 +118,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Never "latest": self-hosted servers download the model and the search index from
+      # releases/latest, and a release has no files until a maintainer attaches them.
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE: ghcr.io/${{ github.repository }}
         run: |
-          gh release create "v${VERSION}" --verify-tag --generate-notes --title "v${VERSION}" \
+          gh release create "v${VERSION}" --verify-tag --latest=false --generate-notes --title "v${VERSION}" \
             --notes "Container image: \`${IMAGE,,}:${VERSION}\`"
 
       # A tag without a release is clutter: if anything above failed, give the version number back.

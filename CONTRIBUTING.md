@@ -16,7 +16,7 @@ pip install -r requirements.txt pytest
 ```
 
 Copy `.env.example` to `.env` and adjust values for your local Redis / PostgreSQL /
-Elasticsearch instances (see `CLAUDE.md` for what each variable controls and what upstream
+Elasticsearch instances (see `AGENTS.md` for what each variable controls and what upstream
 service is expected to have populated the data):
 
 ```bash
@@ -50,11 +50,8 @@ python -m pipeline.main
 Each step can also be run in isolation once its prerequisites are met:
 
 ```bash
-# Step 1 — build training_pairs from the Redis knowledge cache + PostgreSQL nutrient tables
-python -c "from pipeline.transform import transform_and_persist; transform_and_persist()"
-
-# Step 2 — train the XGBoost model and export the artifact (needs training_pairs populated)
-python -c "from pipeline.train import train_and_export; train_and_export()"
+# Steps 1 and 2 — gather the profiles and studies, build the cooking model and export the artifact
+python -c "from pipeline.transform import build_cooking_data; from pipeline.train import train_and_export; train_and_export(build_cooking_data())"
 
 # Step 3 — rebuild the product_search Elasticsearch index (useful when the model itself
 # does not need retraining)
@@ -69,7 +66,7 @@ python -m pipeline.index_search
 
 - Python 3.12, type-annotated function signatures.
 - Keep new pipeline logic in small, focused functions — favor unit-testable helpers
-  (like `_derive_cooked_profile`, `_confidence_weighted_median`) over large monolithic
+  over large monolithic
   functions.
 - No live I/O in unit tests. Mock `SessionLocal`, the Redis client, and the Elasticsearch
   client at their import boundary.

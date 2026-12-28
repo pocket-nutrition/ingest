@@ -1,8 +1,8 @@
 # Pocket Nutrition Ingest
 
-Python training pipeline for [Pocket Nutrition](https://pocketnutrition.org). Reads the ingredient knowledge base out of Redis and raw nutrient source tables out of PostgreSQL, trains an XGBoost model that predicts post-cooking nutrient values, and publishes an Elasticsearch search index used to resolve ingredient names to canonical profiles.
+Python training pipeline for [Pocket Nutrition](https://pocketnutrition.org). Reads the ingredient knowledge base out of Redis and raw nutrient source tables out of PostgreSQL, builds a cooking model that predicts nutrient values after cooking, and publishes an Elasticsearch search index used to resolve ingredient names to canonical profiles.
 
-This repository is a pure **consumer** in the wider Pocket Nutrition pipeline: it never writes back to Redis and never modifies the raw source tables it reads from (`ciqual_foods`, `mccance_foods`, `usda_foods`, `off_products`, ...). Its only outputs are a derived PostgreSQL table (`training_pairs`), a model artifact file, and an Elasticsearch index.
+This repository is a pure **consumer** in the wider Pocket Nutrition pipeline: it never writes back to Redis and never modifies the raw source tables it reads from (`ciqual_foods`, `bls_foods`, `efsa_fcdb_foods`, `off_products`, ...). Its only outputs are a derived PostgreSQL table (`training_pairs`), a model artifact file, and an Elasticsearch index with its export files.
 
 ## Prerequisites
 
@@ -20,11 +20,9 @@ The entry point is `pipeline/main.py`, which runs three steps in order (`python 
 
 | Step | Module | What it does | Output |
 |------|--------|---------------|--------|
-| 1. transform | `pipeline/transform.py` | Builds raw→cooked nutrient training pairs from Redis cooking relationships + nutrient profiles resolved via `pipeline/sync_variants.py`'s `build_nutrient_lookup()`. Also imputes "theoretical" pairs (group-median yield factors) for ingredient/method combinations with a profile but no explicit yield. | `training_pairs` table in PostgreSQL (dropped and recreated each run) |
-| 2. train | `pipeline/train.py` | Runs an Optuna hyperparameter search over an XGBoost `MultiOutputRegressor`, evaluated with grouped k-fold cross-validation (grouped by ingredient so no ingredient leaks between folds), then fits a final model on the full training set. | Model artifact (`joblib` pickle containing the model, scaler, encoders, food/raw nutrient indices, and yield factors) |
-| 3. index_search | `pipeline/index_search.py` | Rebuilds the `product_search` Elasticsearch index: curated knowledge ingredients (only those with at least one source mapping), recipes, and a full stream of Open Food Facts products, all as one alias-swapped index. | `product_search` Elasticsearch index |
-
-Note: `pipeline/sync_variants.py` also contains a `sync_variants()` function, but it is a retired no-op compatibility shim — nutrient profiles are now looked up on demand and embedded directly into `product_search` by the `index_search` step. The active pipeline is the three steps above.
+| 1. gather | `pipeline/transform.py` | Collects the raw profile of each food, the studies that compare its raw and cooked rows in one national table, and the measured yields and retentions of the knowledge base. | In memory |
+| 2. model | `pipeline/train.py`, `pipeline/cooking_model.py` | Averages the studies of each food and cooking method. For a food nobody studied, estimates the change from its food group, corrected by a small XGBoost model. Every estimate is checked on foods the model did not see, and the benchmark is logged. | `model.joblib`, and the `training_pairs` table (what the model answers, rebuilt each run) |
+| 3. index_search | `pipeline/index_search.py` | Rebuilds the `product_search` Elasticsearch index: ingredients, recipes and Open Food Facts products, swapped in at once through an alias. Also writes the index, without the Open Food Facts products, to files next to the model. | `product_search` index and its export files |
 
 ## Running locally
 

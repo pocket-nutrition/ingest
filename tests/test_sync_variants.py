@@ -17,6 +17,20 @@ from pipeline.sync_variants import (
 from pipeline.db import NUTRIENT_COLUMNS
 
 
+class _AnyIngredient(dict):
+    """A catalogue in which every id is an ingredient, without attributes."""
+
+    def __contains__(self, key: object) -> bool:
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _no_ingredient_catalogue():
+    """build_nutrient_lookup reads the catalogue from Redis; these tests have none unless they say so."""
+    with patch("pipeline.sync_variants.fetch_ingredients", return_value=_AnyIngredient()):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # _row_to_nutrients
 # ---------------------------------------------------------------------------
@@ -107,6 +121,82 @@ def test_build_nutrient_lookup_returns_nutrients_for_ciqual_mapping():
     # Session used only for reading
     session.commit.assert_not_called()
     session.close.assert_called_once()
+
+
+def test_build_nutrient_lookup_reads_bls_rows_with_mccance_column_names():
+    mapping = {
+        "source": "bls",
+        "source_id": "G680100",
+        "canonical_ingredient_id": "daikon",
+        "label": "Radish raw",
+    }
+    bls_row = {
+        "bls_code": "G680100",
+        "energy_kcal": 18.0,
+        "protein_g": 1.0,
+        "carbohydrate_g": 2.4,
+        "fibre_g": 2.5,
+    }
+
+    session = _make_session(bls_row)
+
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=[mapping]),
+        patch("pipeline.sync_variants.SessionLocal", return_value=session),
+    ):
+        result = build_nutrient_lookup()
+
+    assert result["daikon"]["energy_kcal"] == pytest.approx(18.0)
+    assert result["daikon"]["carbohydrates_g"] == pytest.approx(2.4)
+    assert result["daikon"]["fiber_g"] == pytest.approx(2.5)
+
+
+def test_build_nutrient_lookup_reads_a_national_table_of_the_efsa_snapshot():
+    mapping = {
+        "source": "nevo",
+        "source_id": "71",
+        "canonical_ingredient_id": "carrot",
+        "label": "Carrot raw av",
+    }
+    efsa_row = {
+        "dataset": "nevo",
+        "food_code": "71",
+        "energy_kcal": 32.0,
+        "carbohydrate_g": 5.3,
+        "fibre_g": 2.9,
+        "sodium_mg": 28.0,
+    }
+    session = _make_session(efsa_row)
+
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=[mapping]),
+        patch("pipeline.sync_variants.SessionLocal", return_value=session),
+    ):
+        result = build_nutrient_lookup()
+
+    assert result["carrot"]["energy_kcal"] == pytest.approx(32.0)
+    assert result["carrot"]["carbohydrates_g"] == pytest.approx(5.3)
+    assert result["carrot"]["fiber_g"] == pytest.approx(2.9)
+    assert session.execute.call_args.args[1] == {"dataset": "nevo", "code": "71"}
+
+
+def test_a_table_without_energy_still_gives_its_other_nutrients_to_the_median():
+    # Frida publishes no energy: the energy comes from the other source, the protein from both
+    # (weighted median: the heavier row wins a tie of two).
+    with_energy = ({"energy_kcal": 30.0, "protein_g": 0.8}, 0.9)
+    without_energy = ({"energy_kcal": None, "protein_g": 0.6}, 0.8)
+
+    merged = _confidence_weighted_median([without_energy, with_energy])
+
+    assert merged["energy_kcal"] == pytest.approx(30.0)
+    assert merged["protein_g"] == pytest.approx(0.8)
+
+
+def test_every_national_table_of_the_efsa_snapshot_has_a_fetcher():
+    from pipeline.sync_variants import _EFSA_FCDB_SOURCES, _SOURCE_FETCHERS, _SOURCE_PRIORITY
+
+    assert set(_EFSA_FCDB_SOURCES) <= set(_SOURCE_FETCHERS)
+    assert set(_EFSA_FCDB_SOURCES) <= set(_SOURCE_PRIORITY)
 
 
 def test_build_nutrient_lookup_skips_unknown_source():
@@ -258,43 +348,40 @@ def test_confidence_weighted_median_high_confidence_pulls_toward_high_value():
 # build_nutrient_lookup — cooking_method filtering and median aggregation
 # ---------------------------------------------------------------------------
 
+def _lookup_with(mappings: list[dict]) -> dict:
+    """Run build_nutrient_lookup with each source returning energy = its source_id."""
+    def fetch(_session, source_id):
+        return {"energy_kcal": float(source_id)}
+
+    fetchers = {"ciqual": fetch}
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=mappings),
+        patch("pipeline.sync_variants.SessionLocal", return_value=MagicMock()),
+        patch.dict("pipeline.sync_variants._SOURCE_FETCHERS", fetchers, clear=True),
+    ):
+        return build_nutrient_lookup()
+
+
+def test_rows_mapped_to_something_that_is_not_an_ingredient_are_left_out():
+    """Curators file the dishes of a table under "_composite": that is not a food to profile."""
+    mappings = [
+        {"source": "ciqual", "source_id": "89", "canonical_ingredient_id": "banana", "cooking_method": "raw"},
+        {"source": "ciqual", "source_id": "25000", "canonical_ingredient_id": "_composite", "cooking_method": "raw"},
+    ]
+    with patch("pipeline.sync_variants.fetch_ingredients", return_value={"banana": {}}):
+        result = _lookup_with(mappings)
+
+    assert set(result) == {"banana"}
+
+
 def test_build_nutrient_lookup_excludes_non_raw_mappings():
     """A mapping with cooking_method='dried' must not contribute to the raw profile."""
-    raw_mapping = {
-        "source": "ciqual", "source_id": "13005",
-        "canonical_ingredient_id": "banana",
-        "cooking_method": "raw", "confidence": 1.0,
-    }
-    dried_mapping = {
-        "source": "ciqual", "source_id": "13089",
-        "canonical_ingredient_id": "banana",
-        "cooking_method": "dried", "confidence": 1.0,
-    }
-    raw_row = {
-        "proteins_g": 1.1, "energy_kcal": 89.0, "fat_g": 0.3,
-        "carbohydrates_g": 23.0,
-        **{col: None for col in ["fiber_g", "sodium_mg", "sugars_g", "calcium_mg",
-                                 "iron_mg", "magnesium_mg", "phosphorus_mg",
-                                 "potassium_mg", "zinc_mg", "vitamin_c_mg",
-                                 "vitamin_d_ug", "vitamin_a_ug", "vitamin_b6_mg",
-                                 "vitamin_b12_ug", "niacin_mg", "saturated_fat_g",
-                                 "monounsaturated_fat_g", "polyunsaturated_fat_g",
-                                 "cholesterol_mg", "water_g", "alcohol_g",
-                                 "organic_acid_g", "ash_g"]},
-    }
+    result = _lookup_with([
+        {"source": "ciqual", "source_id": "89", "canonical_ingredient_id": "banana", "cooking_method": "raw"},
+        {"source": "ciqual", "source_id": "350", "canonical_ingredient_id": "banana", "cooking_method": "dried"},
+    ])
 
-    session = _make_session(raw_row)
-
-    with (
-        patch("pipeline.sync_variants.fetch_mappings", return_value=[raw_mapping, dried_mapping]),
-        patch("pipeline.sync_variants.SessionLocal", return_value=session),
-    ):
-        result = build_nutrient_lookup()
-
-    assert "banana" in result
     assert result["banana"]["energy_kcal"] == pytest.approx(89.0)
-    # Session called once (only for raw mapping, not dried)
-    assert session.execute.call_count == 1
 
 
 def test_build_nutrient_lookup_falls_back_to_dry_when_no_raw_mapping():
@@ -319,27 +406,37 @@ def test_build_nutrient_lookup_falls_back_to_dry_when_no_raw_mapping():
 
 def test_build_nutrient_lookup_ignores_dry_when_raw_mapping_exists():
     """A fresh ingredient with both raw and dry mappings keeps the raw profile only."""
-    raw_mapping = {
-        "source": "ciqual", "source_id": "13005",
-        "canonical_ingredient_id": "banana",
-        "cooking_method": "raw", "confidence": 1.0,
-    }
-    dry_mapping = {
-        "source": "ciqual", "source_id": "13089",
-        "canonical_ingredient_id": "banana",
-        "cooking_method": "dry", "confidence": 1.0,
-    }
-    session = _make_session({"proteins_g": 1.1, "energy_kcal": 89.0, "fat_g": 0.3,
-                             "carbohydrates_g": 23.0})
-
-    with (
-        patch("pipeline.sync_variants.fetch_mappings", return_value=[raw_mapping, dry_mapping]),
-        patch("pipeline.sync_variants.SessionLocal", return_value=session),
-    ):
-        result = build_nutrient_lookup()
+    result = _lookup_with([
+        {"source": "ciqual", "source_id": "89", "canonical_ingredient_id": "banana", "cooking_method": "raw"},
+        {"source": "ciqual", "source_id": "350", "canonical_ingredient_id": "banana", "cooking_method": "dry"},
+    ])
 
     assert result["banana"]["energy_kcal"] == pytest.approx(89.0)
-    assert session.execute.call_count == 1
+
+
+def test_rows_by_ingredient_keep_the_cooked_rows_with_their_state():
+    from pipeline.sync_variants import load_rows_by_ingredient, state_profile
+
+    def fetch(_session, source_id):
+        return {"energy_kcal": float(source_id)}
+
+    mappings = [
+        {"source": "ciqual", "source_id": "41", "canonical_ingredient_id": "carrot"},
+        {"source": "ciqual", "source_id": "30", "canonical_ingredient_id": "carrot", "cooking_method": "boiled"},
+        {"source": "bls", "source_id": "28", "canonical_ingredient_id": "carrot", "cooking_method": "boiled"},
+    ]
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=mappings),
+        patch("pipeline.sync_variants.SessionLocal", return_value=MagicMock()),
+        patch.dict("pipeline.sync_variants._SOURCE_FETCHERS", {"ciqual": fetch, "bls": fetch}, clear=True),
+    ):
+        rows = load_rows_by_ingredient()["carrot"]
+
+    assert sorted((row.state, row.source) for row in rows) == [
+        ("boiled", "bls"), ("boiled", "ciqual"), ("raw", "ciqual"),
+    ]
+    assert state_profile(rows, "boiled", "bls") == {"energy_kcal": 28.0}
+    assert state_profile(rows, "steamed") is None
 
 
 def test_build_nutrient_lookup_aggregates_multiple_raw_sources():
@@ -393,3 +490,139 @@ def test_fetch_mappings_empty_redis():
         result = fetch_mappings()
 
     assert result == []
+
+
+# ---------------------------------------------------------------------------
+# FNDDS is not a source
+# ---------------------------------------------------------------------------
+
+def test_fndds_rows_give_no_profile():
+    """FNDDS foods are recipes computed from other tables: potato chips are not a raw potato."""
+    from pipeline.sync_variants import _SOURCE_FETCHERS
+
+    assert "usda" not in _SOURCE_FETCHERS
+    assert {"usda_foundation", "usda_sr"} <= set(_SOURCE_FETCHERS)
+
+
+def test_a_food_that_extends_another_has_its_profile():
+    ingredients = {"pasta": {}, "spaghetti": {"extends": "pasta"}}
+    with patch("pipeline.sync_variants.fetch_ingredients", return_value=ingredients):
+        result = _lookup_with([{"source": "ciqual", "source_id": "346", "canonical_ingredient_id": "pasta"}])
+
+    assert result["spaghetti"] == result["pasta"]
+
+
+# ---------------------------------------------------------------------------
+# One carbohydrate convention
+# ---------------------------------------------------------------------------
+
+def test_usda_total_carbohydrate_becomes_available_carbohydrate():
+    from pipeline.sync_variants import _with_available_carbohydrate
+
+    # Almonds, USDA: 21.6 g carbohydrate by difference, of which 12.5 g fibre.
+    nutrients = _with_available_carbohydrate({"carbohydrates_g": 21.6, "fiber_g": 12.5}, fibre_free=False)
+
+    assert nutrients["carbohydrates_g"] == pytest.approx(9.1)
+    assert nutrients["fiber_g"] == 12.5
+
+
+def test_usda_carbohydrate_without_a_fibre_value_is_left_out():
+    from pipeline.sync_variants import _with_available_carbohydrate
+
+    nutrients = _with_available_carbohydrate({"carbohydrates_g": 7.0, "fiber_g": None, "protein_g": 2.0}, fibre_free=False)
+
+    assert nutrients["carbohydrates_g"] is None
+    assert nutrients["protein_g"] == 2.0
+
+
+def test_usda_carbohydrate_of_a_food_without_fibre_is_kept_as_it_is():
+    from pipeline.sync_variants import _with_available_carbohydrate
+
+    # Yogurt: lactose, and no fibre value in the row because milk has none.
+    nutrients = _with_available_carbohydrate({"carbohydrates_g": 4.7, "fiber_g": float("nan")}, fibre_free=True)
+
+    assert nutrients["carbohydrates_g"] == 4.7
+
+
+def test_usda_zero_carbohydrate_stays_zero_without_a_fibre_value():
+    from pipeline.sync_variants import _with_available_carbohydrate
+
+    assert _with_available_carbohydrate({"carbohydrates_g": 0.0, "fiber_g": None}, fibre_free=False)["carbohydrates_g"] == 0.0
+
+
+def test_available_carbohydrate_never_goes_below_zero():
+    from pipeline.sync_variants import _with_available_carbohydrate
+
+    assert _with_available_carbohydrate({"carbohydrates_g": 2.0, "fiber_g": 2.4}, fibre_free=False)["carbohydrates_g"] == 0.0
+
+
+def _carbohydrate_lookup(mappings: list[dict], food_group: str) -> dict:
+    def usda(_session, _source_id):
+        return {"carbohydrates_g": 21.6, "fiber_g": 12.5}
+
+    def ciqual(_session, _source_id):
+        return {"carbohydrates_g": 8.0, "fiber_g": 9.9}
+
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=mappings),
+        patch("pipeline.sync_variants.fetch_ingredients", return_value={"almond": {"food_group": food_group}}),
+        patch("pipeline.sync_variants.SessionLocal", return_value=MagicMock()),
+        patch.dict("pipeline.sync_variants._SOURCE_FETCHERS", {"usda_sr": usda, "ciqual": ciqual}, clear=True),
+    ):
+        return build_nutrient_lookup()
+
+
+def test_profile_of_a_usda_only_ingredient_carries_available_carbohydrate():
+    result = _carbohydrate_lookup(
+        [{"source": "usda_sr", "source_id": "1", "canonical_ingredient_id": "almond"}], "nut_seed")
+
+    assert result["almond"]["carbohydrates_g"] == pytest.approx(9.1)
+
+
+def test_european_rows_are_not_converted():
+    result = _carbohydrate_lookup(
+        [{"source": "ciqual", "source_id": "1", "canonical_ingredient_id": "almond"}], "nut_seed")
+
+    assert result["almond"]["carbohydrates_g"] == pytest.approx(8.0)
+
+
+def _fibreless_usda_lookup(mappings: list[dict]) -> dict:
+    def usda(_session, _source_id):
+        return {"carbohydrates_g": 60.0, "fiber_g": None, "protein_g": 21.0}
+
+    def ciqual(_session, _source_id):
+        return {"carbohydrates_g": 41.0, "fiber_g": 15.0}
+
+    with (
+        patch("pipeline.sync_variants.fetch_mappings", return_value=mappings),
+        patch("pipeline.sync_variants.fetch_ingredients", return_value={"black_eyed_pea": {"food_group": "legume"}}),
+        patch("pipeline.sync_variants.SessionLocal", return_value=MagicMock()),
+        patch.dict("pipeline.sync_variants._SOURCE_FETCHERS", {"usda_sr": usda, "ciqual": ciqual}, clear=True),
+    ):
+        return build_nutrient_lookup()
+
+
+def test_total_carbohydrate_is_the_last_resort_when_no_row_gives_the_available_one():
+    # Black-eyed peas: one USDA row, no fibre value. Without a fallback the profile had no
+    # carbohydrate at all and the API answered 0 g for a food that holds 60.
+    result = _fibreless_usda_lookup(
+        [{"source": "usda_sr", "source_id": "1", "canonical_ingredient_id": "black_eyed_pea"}])
+
+    assert result["black_eyed_pea"]["carbohydrates_g"] == 60.0
+    assert result["black_eyed_pea"]["protein_g"] == 21.0
+
+
+def test_total_carbohydrate_gives_way_to_a_row_with_the_available_one():
+    result = _fibreless_usda_lookup([
+        {"source": "usda_sr", "source_id": "1", "canonical_ingredient_id": "black_eyed_pea"},
+        {"source": "ciqual", "source_id": "2", "canonical_ingredient_id": "black_eyed_pea"},
+    ])
+
+    assert result["black_eyed_pea"]["carbohydrates_g"] == 41.0
+
+
+def test_the_fallback_value_never_shows_in_a_profile():
+    result = _fibreless_usda_lookup(
+        [{"source": "usda_sr", "source_id": "1", "canonical_ingredient_id": "black_eyed_pea"}])
+
+    assert set(result["black_eyed_pea"]) == {"carbohydrates_g", "protein_g"}

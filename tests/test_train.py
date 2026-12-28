@@ -1,79 +1,138 @@
-"""Unit tests for the masked multi-output training helpers (no DB, no Redis)."""
+"""pipeline.train: the artifact ml loads and the table Community shows."""
 from __future__ import annotations
 
-from types import SimpleNamespace
+import json
 
-import numpy as np
 import pytest
-from sklearn.multioutput import MultiOutputRegressor
 
-from pipeline.train import _fit_masked, _group_yield_factors, _masked_mae
-
-_PARAMS = {"n_estimators": 50, "max_depth": 2, "learning_rate": 0.3}
-
-
-def test_fit_masked_learns_each_target_from_observed_rows_only():
-    # Rows with x=1 have target 100 when measured; most of them are unmeasured (NaN).
-    # The observed median is 0 (ten rows at x=0), so median imputation would drag the
-    # x=1 prediction towards 0. Masking must leave it at the measured 100.
-    x = np.array([[0.0]] * 10 + [[1.0]] * 15)
-    measured = [0.0] * 10 + [100.0] * 5 + [np.nan] * 10
-    y = np.column_stack([np.full(len(x), 5.0), measured])
-    weights = np.ones(len(x))
-
-    model = _fit_masked(_PARAMS, x, y, weights)
-
-    assert isinstance(model, MultiOutputRegressor)
-    pred = model.predict(np.array([[1.0]]))
-    assert pred.shape == (1, 2)
-    assert pred[0, 0] == pytest.approx(5.0, abs=0.5)
-    assert pred[0, 1] > 90.0
+from pipeline.cooking import COOKING_METHODS, cook
+from pipeline.train import MODEL_VERSION, TARGET_COLUMNS, build_artifact, raw_index_of, training_pairs
+from tests.synthetic import catalogue
 
 
-def test_fit_masked_rejects_a_target_without_any_observation():
-    x = np.array([[0.0], [1.0], [2.0]])
-    y = np.column_stack([[1.0, 2.0, 3.0], [np.nan, np.nan, np.nan]])
-
-    with pytest.raises(ValueError, match="target 1"):
-        _fit_masked(_PARAMS, x, y, np.ones(3))
+@pytest.fixture(scope="module")
+def artifact() -> dict:
+    return build_artifact(catalogue())
 
 
-def test_masked_mae_ignores_missing_truth():
-    y_true = np.array([[1.0, np.nan], [3.0, 4.0]])
-    y_pred = np.array([[2.0, 0.0], [3.0, 6.0]])
+def test_raw_index_keeps_the_measured_nutrients_of_each_food():
+    index = raw_index_of({"cod": {"energy_kcal": 76.0, "protein_g": 17.5, "fiber_g": None, "unknown": 1.0}})
 
-    assert _masked_mae(y_true, y_pred) == pytest.approx([0.5, 2.0])
-
-
-def test_masked_mae_is_nan_for_a_target_without_truth():
-    y_true = np.array([[1.0, np.nan]])
-    y_pred = np.array([[1.0, 9.0]])
-
-    mae = _masked_mae(y_true, y_pred)
-    assert mae[0] == 0.0
-    assert np.isnan(mae[1])
+    assert index == {"cod": {"energy_kcal": 76.0, "protein_g": 17.5}}
 
 
-def _pair(group, method, yield_f, theoretical=False):
-    return SimpleNamespace(food_group=group, cooking_method=method, yield_f=yield_f, is_theoretical=theoretical)
+def test_raw_index_leaves_out_a_food_without_energy():
+    # A few measured nutrients and nothing to count calories with.
+    assert raw_index_of({"sea_water": {"sodium_mg": 1000.0}}) == {}
 
 
-def test_group_yield_factors_is_the_median_of_known_yields_per_group_and_method():
-    pairs = [
-        _pair("meat", "grilled", 0.70), _pair("meat", "grilled", 0.75), _pair("meat", "grilled", 0.80),
-        _pair("cereal", "boiled", 2.5), _pair("cereal", "boiled", 2.3), _pair("cereal", "boiled", 2.4),
-    ]
-    assert _group_yield_factors(pairs) == {
-        "meat": {"grilled": pytest.approx(0.75)},
-        "cereal": {"boiled": pytest.approx(2.4)},
+def test_the_artifact_holds_what_ml_reads(artifact):
+    assert artifact["model_version"] == MODEL_VERSION
+    assert artifact["target_columns"] == TARGET_COLUMNS
+    for key in ("feature_spec", "family_estimates", "yield_model", "fat_model", "study_noise",
+                "cooking_vectors", "family_retention", "yield_factors", "raw_index",
+                "usual_methods", "absorption_factors", "example_support", "published_yields", "example_support_reference",
+                "benchmark", "self_check"):
+        assert key in artifact, key
+
+
+def test_the_artifact_serves_the_yields_of_knowledge_and_of_the_studies(artifact):
+    assert artifact["yield_factors"]["grain_0"]["boiled"] == pytest.approx(2.8)
+    assert "grilled" in artifact["yield_factors"]["meat_0"]
+
+
+def test_published_yields_add_the_estimate_where_a_food_has_no_yield(artifact):
+    published = artifact["published_yields"]
+
+    # ostrich has a raw profile and no yield: it gets the estimate of meats, where meats are studied.
+    assert "ostrich" not in artifact["yield_factors"]
+    assert published["ostrich"]["grilled"] == pytest.approx(
+        cook(artifact, "ostrich", "grilled", "meat", artifact["raw_index"]["ostrich"]).yield_factor, abs=1e-4,
+    )
+    assert "sugar" not in published  # nobody studied its group: nothing to publish
+    assert published["grain_0"]["boiled"] == artifact["yield_factors"]["grain_0"]["boiled"]
+
+
+def test_an_app_reading_the_published_yields_converts_like_the_model(artifact):
+    from pipeline.cooking import COOKING_METHODS, resolve_yield
+
+    data = catalogue()
+    for ingredient_id, raw in artifact["raw_index"].items():
+        group = (data.ingredients.get(ingredient_id) or {}).get("food_group") or "other"
+        for method in COOKING_METHODS:
+            resolved = resolve_yield(artifact["published_yields"].get(ingredient_id, {}), method)
+            app_factor = resolved[0] if resolved else 1.0
+            served = cook(artifact, ingredient_id, method, group, raw).yield_factor
+            assert app_factor == pytest.approx(served, abs=1e-4), (ingredient_id, method)
+
+
+def test_the_artifact_names_the_usual_cooking_method_of_a_food():
+    data = catalogue()
+    ingredients = {
+        **data.ingredients,
+        "meat_0": {"food_group": "meat", "typical_state": "grilled"},
+        "sugar": {"food_group": "sweetener", "typical_state": "raw"},
     }
 
+    built = build_artifact(data._replace(ingredients=ingredients))
 
-def test_group_yield_factors_ignores_theoretical_pairs_and_thin_groups():
-    # Theoretical pairs already use a group median: counting them would be circular.
-    pairs = [
-        _pair("fish", "steamed", 0.8), _pair("fish", "steamed", 0.9),        # only 2 known yields
-        _pair("fish", "steamed", 0.5, theoretical=True),
-        _pair(None, "boiled", 1.0), _pair("dairy", "boiled", None),
-    ]
-    assert _group_yield_factors(pairs) == {}
+    assert built["usual_methods"] == {"meat_0": "grilled"}
+    assert cook(built, "meat_0", "cooked", "meat", data.profiles["meat_0"]).method == "grilled"
+
+
+def test_a_vegetable_without_a_usual_method_is_answered_boiled():
+    data = catalogue(meats=20)
+    ingredients = {**data.ingredients, "meat_0": {"food_group": "vegetable"},
+                   "meat_1": {"food_group": "vegetable", "typical_state": "raw"},
+                   "meat_2": {"food_group": "vegetable", "typical_state": "fried"}}
+
+    built = build_artifact(data._replace(ingredients=ingredients))
+
+    assert built["usual_methods"] == {"meat_0": "boiled", "meat_1": "boiled", "meat_2": "fried"}
+
+
+def test_absorption_factors_are_copied_from_the_catalogue():
+    data = catalogue()
+    ingredients = {**data.ingredients, "grain_0": {"food_group": "cereal", "absorption_factors": {"iron_mg": 0.1}}}
+
+    built = build_artifact(data._replace(ingredients=ingredients))
+
+    assert built["absorption_factors"] == {"grain_0": {"iron_mg": 0.1}}
+
+
+def test_self_check_cases_replay_to_the_same_answer(artifact):
+    cases = artifact["self_check"]
+
+    assert {bool(artifact["cooking_vectors"].get(c["ingredient_id"], {}).get(c["method"], {}).get("studies"))
+            for c in cases} == {True, False}
+    for case in cases:
+        cooked = cook(artifact, case["ingredient_id"], case["method"], case["food_group"], case["raw"])
+        assert cooked.per_raw == case["per_raw"]
+        assert cooked.yield_factor == case["yield_factor"]
+
+
+def test_without_any_studied_pair_there_is_no_artifact():
+    data = catalogue()
+
+    with pytest.raises(RuntimeError, match="No studied"):
+        build_artifact(data._replace(studies={}, studied_yields={}))
+
+
+def test_training_pairs_say_what_the_model_answers_and_on_what_basis(artifact):
+    rows = training_pairs(artifact, catalogue())
+
+    assert len(rows) == len(artifact["raw_index"]) * len(COOKING_METHODS)
+    by_key = {(row["food_name"], row["cooking_method"]): row for row in rows}
+
+    studied = by_key[("meat_0", "grilled")]
+    assert (studied["source"], studied["is_theoretical"], studied["food_group"]) == ("studied", False, "meat")
+    assert studied["yield_f"] == pytest.approx(artifact["yield_factors"]["meat_0"]["grilled"])
+    assert json.loads(studied["cooked_profile"])["protein_g"] == pytest.approx(21.0)
+
+    estimated = by_key[("ostrich", "grilled")]
+    assert (estimated["source"], estimated["is_theoretical"]) == ("estimated", True)
+    assert 0.7 < estimated["yield_f"] < 0.85
+
+    unknown = by_key[("sugar", "fried")]
+    assert unknown["yield_f"] == 1.0 and unknown["is_theoretical"]
+    assert json.loads(unknown["raw_profile"])["energy_kcal"] == 400.0

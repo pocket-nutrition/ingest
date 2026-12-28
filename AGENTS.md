@@ -1,13 +1,13 @@
 # Pocket Nutrition Ingest
 
-Python pipeline that trains the XGBoost cooking-transform model and indexes the Knowledge catalogue into Elasticsearch for product search.
+Python pipeline that builds the cooking model and indexes the Knowledge catalogue into Elasticsearch for product search.
 
 ## Pipeline steps
 
 | Step | Module | Output |
 |------|--------|--------|
-| 1. transform | `pipeline/transform.py` | `training_pairs` in PostgreSQL |
-| 2. train | `pipeline/train.py` | `model.joblib` on shared volume |
+| 1. gather | `pipeline/transform.py` | raw profiles and raw/cooked studies, in memory |
+| 2. model | `pipeline/train.py` | `model.joblib` on shared volume, `training_pairs` in PostgreSQL |
 | 3. index_search | `pipeline/index_search.py` | `product_search` index in Elasticsearch |
 
 ### Step 3 — `product_search` Elasticsearch index
@@ -55,8 +55,10 @@ python -m pipeline.index_search
 | Module | Purpose |
 |--------|---------|
 | `pipeline/main.py` | Entry point — runs all 3 steps |
-| `pipeline/transform.py` | Builds training pairs from Knowledge Redis |
-| `pipeline/train.py` | XGBoost + Optuna, exports model artifact |
+| `pipeline/transform.py` | Gathers profiles, studies, yields and retentions |
+| `pipeline/cooking_model.py` | Averages the studies, estimates the rest per food group |
+| `pipeline/cooking.py` | Applies the model; same file as `app/cooking.py` in `pocket-nutrition/ml`, change both together |
+| `pipeline/train.py` | Builds and exports the model artifact |
 | `pipeline/index_search.py` | Indexes Knowledge catalogue into Elasticsearch |
 | `pipeline/knowledge_store.py` | Redis client — `fetch_ingredients()` |
 | `pipeline/utils.py` | `slugify()` — must match the equivalent slugify helper in `pocket-nutrition/api` |

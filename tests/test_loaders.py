@@ -1,4 +1,4 @@
-"""Unit tests for the pipeline helpers (no DB, no network)."""
+"""Unit tests for the v2 pipeline helpers (no DB, no network)."""
 import json
 from unittest.mock import MagicMock, patch
 
@@ -10,7 +10,6 @@ from pipeline.utils import (
     normalize_to_raw_basis,
     slugify,
 )
-from pipeline.transform import _derive_cooked_profile
 
 
 # ---------------------------------------------------------------------------
@@ -27,6 +26,11 @@ def test_slugify_accents():
 
 def test_slugify_ligature():
     assert slugify("épinards") == "epinards"
+
+
+@pytest.mark.parametrize("apostrophe", ["'", "\u2019", "\u2018", "\u201b", "\u02bc", "\u2032"])
+def test_slugify_reads_every_apostrophe_the_same(apostrophe):
+    assert slugify(f"farine de malt d{apostrophe}orge") == "farine_de_malt_d_orge"
 
 
 def test_slugify_length_cap():
@@ -57,90 +61,7 @@ def test_normalize_to_raw_basis():
 
 
 # ---------------------------------------------------------------------------
-# transform helpers
-# ---------------------------------------------------------------------------
-
-# Training targets are expressed per 100 g of RAW input — the basis ml scales by
-# (raw weight / 100, after converting a cooked weight with the yield). Cooking does not create
-# nutrients, so per raw gram they are conserved (times retention); only water follows the mass
-# change. Concentration per 100 g of cooked food is then recovered by ml via the yield.
-
-def test_derive_cooked_profile_conserves_nutrients_per_raw_gram_and_loses_water():
-    # yield=0.8: 100 g raw becomes 80 g cooked; the 20 g lost is water
-    raw = {"energy_kcal": 165.0, "protein_g": 23.0, "water_g": 65.0}
-    cooked = _derive_cooked_profile(raw, 0.8)
-    assert cooked["water_g"] == pytest.approx(65.0 - 100.0 * 0.2)
-    assert cooked["energy_kcal"] == pytest.approx(165.0)
-    assert cooked["protein_g"] == pytest.approx(23.0)
-
-
-def test_derive_cooked_profile_is_per_raw_basis_not_per_cooked():
-    # Guard against re-introducing the per-cooked target (raw / yield): ml already divides
-    # a cooked weight by the yield, so a per-cooked target concentrates nutrients twice.
-    raw = {"energy_kcal": 110.0}
-    assert _derive_cooked_profile(raw, 0.7)["energy_kcal"] != pytest.approx(110.0 / 0.7)
-
-
-def test_derive_cooked_profile_water_clamped_to_zero():
-    raw = {"water_g": 5.0, "energy_kcal": 300.0}
-    cooked = _derive_cooked_profile(raw, 0.5)
-    assert cooked["water_g"] == 0.0
-    assert cooked["energy_kcal"] == pytest.approx(300.0)
-
-
-def test_derive_cooked_profile_absorbed_water_when_yield_above_one():
-    # yield=1.5: 100 g dry pasta absorbs 50 g water; nutrients per raw gram are unchanged
-    raw = {"energy_kcal": 350.0, "protein_g": 12.0, "water_g": 12.0}
-    cooked = _derive_cooked_profile(raw, 1.5)
-    assert cooked["water_g"] == pytest.approx(12.0 + 50.0)
-    assert cooked["energy_kcal"] == pytest.approx(350.0)
-    assert cooked["protein_g"] == pytest.approx(12.0)
-
-
-def test_derive_cooked_profile_no_water_key():
-    raw = {"energy_kcal": 200.0, "protein_g": 10.0}
-    cooked = _derive_cooked_profile(raw, 0.7)
-    assert cooked["energy_kcal"] == pytest.approx(200.0)
-    assert cooked["protein_g"] == pytest.approx(10.0)
-
-
-def test_derive_cooked_profile_none_values_preserved():
-    raw = {"energy_kcal": 100.0, "vitamin_c_mg": None}
-    cooked = _derive_cooked_profile(raw, 0.8)
-    assert cooked["vitamin_c_mg"] is None
-    assert cooked["energy_kcal"] == pytest.approx(100.0)
-
-
-def test_derive_cooked_profile_zero_yield_returns_raw():
-    raw = {"energy_kcal": 100.0, "protein_g": 10.0}
-    cooked = _derive_cooked_profile(raw, 0.0)
-    assert cooked == raw
-
-
-def test_derive_cooked_profile_applies_retention_factor():
-    # Boiled spinach: vitamin_c_mg retention ≈ 0.55; energy_kcal has no retention factor
-    raw = {"vitamin_c_mg": 28.0, "energy_kcal": 23.0}
-    retention = {"vitamin_c_mg": 0.55}
-    cooked = _derive_cooked_profile(raw, 0.8375, nutrient_retention=retention)
-    assert cooked["vitamin_c_mg"] == pytest.approx(28.0 * 0.55, rel=1e-3)
-    assert cooked["energy_kcal"] == pytest.approx(23.0, rel=1e-3)
-
-
-def test_derive_cooked_profile_retention_missing_key_defaults_to_one():
-    raw = {"protein_g": 20.0}
-    cooked = _derive_cooked_profile(raw, 0.7, nutrient_retention={"vitamin_c_mg": 0.55})
-    assert cooked["protein_g"] == pytest.approx(20.0, rel=1e-3)
-
-
-def test_derive_cooked_profile_none_retention_ignored():
-    raw = {"energy_kcal": 100.0}
-    cooked_no_ret = _derive_cooked_profile(raw, 0.8, nutrient_retention=None)
-    cooked_empty = _derive_cooked_profile(raw, 0.8, nutrient_retention={})
-    assert cooked_no_ret == cooked_empty
-
-
-# ---------------------------------------------------------------------------
-# knowledge_store (mocked Redis)
+# knowledge store
 # ---------------------------------------------------------------------------
 
 def test_fetch_relationships_returns_parsed_dicts():
@@ -184,3 +105,49 @@ def test_fetch_ingredients_returns_slug_dict():
 
     assert "chicken_breast" in result
     assert result["chicken_breast"]["food_group"] == "meat"
+
+
+def test_knowledge_yields_files_a_cooked_yield_under_the_typical_cooking_method():
+    from pipeline.utils import knowledge_yields
+
+    relationships = [
+        {"raw_id": "rice", "cooking_method": "cooked", "yield_factor": 2.2286},
+        {"raw_id": "carrot", "cooking_method": "cooked", "yield_factor": 0.85},
+        {"raw_id": "cod", "cooking_method": "cooked", "yield_factor": 0.7},
+        {"raw_id": "cod", "cooking_method": "steamed", "yield_factor": 0.77},
+        {"raw_id": "beef", "cooking_method": "grilled", "yield_factor": None},
+        {"raw_id": "lamb", "cooking_method": "roasted", "yield_factor": 0.7},
+    ]
+    ingredients = {
+        "rice": {"typical_state": "boiled"},
+        "carrot": {"typical_state": "raw"},
+        "cod": {"typical_state": "steamed"},
+        "lamb": {"typical_state": "roasted"},
+    }
+
+    assert knowledge_yields(relationships, ingredients) == {
+        "rice": {"cooked": 2.2286, "boiled": 2.2286},  # Cooked = the default method
+        "carrot": {"cooked": 0.85},  # raw by default: the cooked yield stays generic only
+        # With a yield for its usual method, "cooked" is that yield
+        "cod": {"cooked": 0.77, "steamed": 0.77},
+        "lamb": {"roasted": 0.7},  # no "cooked" yield is made up
+    }
+
+
+def test_fetch_mappings_leaves_out_unlinked_and_ignored_rows_except_for_the_weight():
+    from pipeline.knowledge_store import fetch_mappings
+
+    mappings = [
+        {"source": "bls", "source_id": "T204100", "canonical_ingredient_id": "cod"},
+        {"source": "bls", "source_id": "T204152", "canonical_ingredient_id": "cod", "ignored": "weight gain"},
+        {"source": "fineli", "source_id": "1", "canonical_ingredient_id": "leek", "ignored": "weight only: fried in oil."},
+        {"source": "bls", "source_id": "X1", "canonical_ingredient_id": None},
+    ]
+    mock_r = MagicMock()
+    mock_r.scan.side_effect = [(0, [f"knowledge:mapping:bls:{m['source_id']}" for m in mappings])]
+    mock_r.mget.return_value = [json.dumps(m) for m in mappings]
+
+    with patch("pipeline.knowledge_store._r", return_value=mock_r):
+        result = fetch_mappings()
+
+    assert [m["source_id"] for m in result] == ["T204100", "1"]
